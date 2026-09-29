@@ -19,10 +19,13 @@
     model_id: Qwen/Qwen3.8-27B
     served_model_name: synth
     vllm_port: 8000
-    max_model_len: 32768
+    max_model_len: 16384
     gpu_memory_utilization: 0.90
-    # Leeg = bf16; "fp8" voor bijv. google/gemma-4-31B-it op 1x H100
-    quantization: ""
+    # "auto" = aantal GPU's uit nvidia-smi; of een getal om te forceren
+    tensor_parallel_size: auto
+    # "auto" = fp8 als totale VRAM < 70 GB (bijv. 2x A10 = 48 GB), anders bf16.
+    # Of forceer: "fp8", of "none" voor bf16.
+    quantization: auto
     # Hugging Face token voor gated modellen (Gemma); nooit in Git
     hf_token: ""
 
@@ -190,6 +193,21 @@
         msg: "Geen GPU gevonden (nvidia-smi faalt): vLLM wordt overgeslagen, Marimo is wel geïnstalleerd."
       when: gpu_info.rc != 0
 
+    - name: Bepaal aantal GPU's, totale VRAM en quantization
+      set_fact:
+        gpu_count: "{{ gpu_info.stdout_lines | length }}"
+        vram_total_mib: "{{ gpu_info.stdout_lines | map('regex_replace', '^.*,\\s*(\\d+)\\s*MiB.*$', '\\1') | map('int') | sum }}"
+      when: gpu_info.rc == 0
+
+    - name: Zet effectieve vLLM-instellingen
+      set_fact:
+        tp_effective: "{{ (gpu_count | int) if (tensor_parallel_size | string) == 'auto' else (tensor_parallel_size | int) }}"
+        quant_effective: >-
+          {{ ('fp8' if (vram_total_mib | int) < 70000 else '')
+             if (quantization | string) == 'auto'
+             else ('' if (quantization | string) == 'none' else quantization) }}
+      when: gpu_info.rc == 0
+
     # =========================================================================
     # 7. VLLM: INSTALLATIE EN SERVICE (alleen met GPU)
     # =========================================================================
@@ -253,8 +271,9 @@
                 --host 127.0.0.1 --port {{ vllm_port }} \
                 --served-model-name {{ served_model_name }} \
                 --max-model-len {{ max_model_len }} \
-                --gpu-memory-utilization {{ gpu_memory_utilization }}{% if quantization | length > 0 %} \
-                --quantization {{ quantization }}{% endif %}
+                --tensor-parallel-size {{ tp_effective }} \
+                --gpu-memory-utilization {{ gpu_memory_utilization }}{% if quant_effective | length > 0 %} \
+                --quantization {{ quant_effective }}{% endif %}
 
               Restart=on-failure
               RestartSec=10
@@ -283,7 +302,7 @@
           Werkmap: {{ workdir }}
           {% if gpu_info.rc == 0 %}
           vLLM geïnstalleerd (NIET gestart). GPU: {{ gpu_info.stdout }}
-          Model: {{ model_id }} (quantization: {{ quantization | default('bf16', true) }})
+          Model: {{ model_id }} (quantization: {{ quant_effective | default('bf16', true) }}, tensor-parallel: {{ tp_effective }}, VRAM totaal: {{ vram_total_mib }} MiB)
           Start:  sudo systemctl start vllm   (eerste keer downloadt het model)
           Stop:   sudo systemctl stop vllm    (GPU vrijgeven voor finetunen)
           Logs:   journalctl -u vllm -f
