@@ -1,0 +1,169 @@
+---
+- name: Installeer vLLM v1
+  hosts: localhost
+  gather_facts: true
+  become: true
+
+  vars:
+    install_user: ubuntu
+    marimo_venv_path: /home/ubuntu/venv
+    vllm_venv_path: /home/ubuntu/venv-vllm
+    hf_home: /home/ubuntu/hf-cache
+    vllm_env_file: /etc/vllm/vllm.env
+
+    # Model en serverinstellingen (overschrijfbaar via SRC-parameters / extra vars)
+    model_id: Qwen/Qwen3.8-27B
+    served_model_name: synth
+    vllm_port: 8000
+    max_model_len: 32768
+    gpu_memory_utilization: 0.90
+    # Leeg laten voor bf16; "fp8" voor bijv. google/gemma-4-31B-it op 1x H100
+    quantization: ""
+    # Hugging Face token (nodig voor gated modellen zoals Gemma); nooit in Git
+    hf_token: ""
+
+  tasks:
+
+    # =========================================================================
+    # 1. GPU CONTROLE
+    # =========================================================================
+
+    - name: Lees GPU-informatie uit
+      command: nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+      register: gpu_info
+      changed_when: false
+      failed_when: false
+
+    - name: Toon GPU
+      debug:
+        msg: "{{ gpu_info.stdout | default('nvidia-smi niet beschikbaar: geen GPU of driver ontbreekt') }}"
+
+    - name: Stop als er geen GPU is
+      fail:
+        msg: "Geen GPU gevonden (nvidia-smi faalt). vLLM heeft een NVIDIA GPU nodig."
+      when: gpu_info.rc != 0
+
+    # =========================================================================
+    # 2. SYSTEEM DEPENDENCIES
+    # =========================================================================
+
+    - name: Installeer build-tools
+      apt:
+        update_cache: yes
+        name:
+          - build-essential
+          - git
+        state: present
+
+    # =========================================================================
+    # 3. APARTE VENV VOOR VLLM (los van Marimo, vanwege torch-versies)
+    # =========================================================================
+
+    - name: Maak vLLM virtuele omgeving aan met uv
+      become_user: "{{ install_user }}"
+      command: uv venv --python 3.12 {{ vllm_venv_path }}
+      args:
+        creates: "{{ vllm_venv_path }}"
+
+    - name: Installeer vLLM met uv
+      become_user: "{{ install_user }}"
+      command: uv pip install vllm --torch-backend=auto
+      environment:
+        VIRTUAL_ENV: "{{ vllm_venv_path }}"
+
+    # =========================================================================
+    # 4. OPENAI-CLIENT IN MARIMO VENV (notebook praat met vLLM via de API)
+    # =========================================================================
+
+    - name: Installeer openai-client in Marimo venv (alleen als die bestaat)
+      become_user: "{{ install_user }}"
+      command: uv pip install openai
+      environment:
+        VIRTUAL_ENV: "{{ marimo_venv_path }}"
+      register: openai_install
+      failed_when: false
+      changed_when: "'Installed' in openai_install.stderr"
+
+    # =========================================================================
+    # 5. MODELCACHE EN CONFIG (token buiten Git, alleen leesbaar voor ubuntu)
+    # =========================================================================
+
+    - name: Maak modelcache-map aan
+      file:
+        path: "{{ hf_home }}"
+        state: directory
+        owner: "{{ install_user }}"
+        mode: "0755"
+
+    - name: Maak vLLM config-map aan
+      file:
+        path: /etc/vllm
+        state: directory
+        mode: "0755"
+
+    - name: Schrijf environment-bestand voor vLLM (met HF-token indien opgegeven)
+      copy:
+        dest: "{{ vllm_env_file }}"
+        owner: "{{ install_user }}"
+        mode: "0600"
+        force: "{{ hf_token | length > 0 }}"
+        content: |
+          HF_HOME={{ hf_home }}
+          {% if hf_token | length > 0 %}
+          HF_TOKEN={{ hf_token }}
+          {% endif %}
+      no_log: true
+
+    # =========================================================================
+    # 6. SYSTEMD SERVICE (alleen op localhost, standaard NIET gestart)
+    # =========================================================================
+
+    - name: Maak systemd service aan voor vLLM
+      copy:
+        dest: /etc/systemd/system/vllm.service
+        content: |
+          [Unit]
+          Description=vLLM OpenAI-compatible server
+          After=network.target
+
+          [Service]
+          Type=simple
+          User={{ install_user }}
+          EnvironmentFile={{ vllm_env_file }}
+          Environment="PATH={{ vllm_venv_path }}/bin:/usr/local/bin:/usr/bin:/bin"
+          ExecStart={{ vllm_venv_path }}/bin/vllm serve {{ model_id }} \
+            --host 127.0.0.1 --port {{ vllm_port }} \
+            --served-model-name {{ served_model_name }} \
+            --max-model-len {{ max_model_len }} \
+            --gpu-memory-utilization {{ gpu_memory_utilization }}{% if quantization | length > 0 %} \
+            --quantization {{ quantization }}{% endif %}
+
+          Restart=on-failure
+          RestartSec=10
+          TimeoutStartSec=1800
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Laad systemd opnieuw, zet vLLM uit (start handmatig na finetunen)
+      systemd:
+        name: vllm
+        enabled: no
+        state: stopped
+        daemon_reload: yes
+
+    # =========================================================================
+    # 7. KLAAR
+    # =========================================================================
+
+    - name: Installatie voltooid
+      debug:
+        msg: |
+          === VLLM KLAAR (niet gestart) ===
+          GPU: {{ gpu_info.stdout }}
+          Model: {{ model_id }} (quantization: {{ quantization | default('bf16', true) }})
+          Start:  sudo systemctl start vllm    (eerste keer downloadt het model, duurt even)
+          Stop:   sudo systemctl stop vllm     (GPU vrijgeven voor finetunen)
+          Logs:   journalctl -u vllm -f
+          API:    http://127.0.0.1:{{ vllm_port }}/v1  (model-naam: {{ served_model_name }})
+          Token:  {{ 'ingesteld' if hf_token | length > 0 else 'NIET ingesteld (zet HF_TOKEN in ' ~ vllm_env_file ~ ' voor gated modellen)' }}
