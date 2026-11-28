@@ -122,6 +122,17 @@
     # 7. SYSTEEMD SERVICE VOOR MARIMO (alleen bereikbaar op localhost)
     # =========================================================================
 
+    - name: Schrijf Hugging Face token naar beveiligd omgevingsbestand
+      copy:
+        dest: /etc/marimo.env
+        owner: root
+        group: root
+        mode: "0600"
+        content: |
+          HF_TOKEN={{ whisperx_hf_token }}
+      no_log: true
+      when: whisperx_hf_token is defined
+
     - name: Maak systemd service aan voor Marimo
       copy:
         dest: /etc/systemd/system/marimo.service
@@ -136,6 +147,7 @@
           WorkingDirectory={{ workdir }}
           Environment="PATH={{ venv_path }}/bin:/usr/local/bin:/usr/bin:/bin"
           Environment="VIRTUAL_ENV={{ venv_path }}"
+          EnvironmentFile=-/etc/marimo.env
           ExecStart={{ venv_path }}/bin/marimo edit --host 127.0.0.1 --port {{ marimo_port }} --no-token --allow-origins http://localhost:{{ marimo_port }}
           Restart=on-failure
           RestartSec=5
